@@ -1,9 +1,11 @@
+// phone.go
 package phone
 
 import (
 	"fmt"
 	"net/smtp"
 	"strings"
+	"sync"
 )
 
 type Client struct {
@@ -75,20 +77,51 @@ func (c *Client) SendSMS(phoneNumber, message string) error {
 		message = message[:160]
 	}
 
-	var lastErr error
-
-	for _, carrier := range carrierGateways {
-		smsEmail := cleanPhone + carrier.gateway
-
-		err := c.sendEmail(smsEmail, message)
-		if err == nil {
-			return nil
-		}
-
-		lastErr = fmt.Errorf("%s failed: %w", carrier.name, err)
+	type result struct {
+		carrier string
+		err     error
 	}
 
-	return fmt.Errorf("failed to send SMS via all carriers. Last error: %w", lastErr)
+	results := make(chan result, len(carrierGateways))
+	var wg sync.WaitGroup
+
+	for _, carrier := range carrierGateways {
+		wg.Add(1)
+		go func(cg struct{ name, gateway string }) {
+			defer wg.Done()
+
+			smsEmail := cleanPhone + cg.gateway
+			err := c.sendEmail(smsEmail, message)
+			results <- result{carrier: cg.name, err: err}
+		}(carrier)
+	}
+
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var successCarriers []string
+	var failedCarriers []string
+
+	for res := range results {
+		if res.err == nil {
+			successCarriers = append(successCarriers, res.carrier)
+		} else {
+			failedCarriers = append(failedCarriers, fmt.Sprintf("%s: %v", res.carrier, res.err))
+		}
+	}
+
+	if len(successCarriers) == 0 {
+		return fmt.Errorf("all carriers failed: %s", strings.Join(failedCarriers, "; "))
+	}
+
+	fmt.Printf("Successfully sent to carriers: %s\n", strings.Join(successCarriers, ", "))
+	if len(failedCarriers) > 0 {
+		fmt.Printf("Failed carriers: %s\n", strings.Join(failedCarriers, "; "))
+	}
+
+	return nil
 }
 
 func (c *Client) SendSMSToCarrier(phoneNumber, carrierName, message string) error {
